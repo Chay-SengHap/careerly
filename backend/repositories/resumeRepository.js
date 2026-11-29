@@ -1,4 +1,5 @@
 import prisma from "../db/prisma.js";
+import { buildResumeUpdateData } from "../utils/resumeUpdateData.js";
 
 const resumeIncludeRelations = {
   personal_info: true,
@@ -99,6 +100,14 @@ export async function getUserResumes(userId) {
     console.error("Repository error fetching user resumes:", error);
     throw error;
   }
+}
+
+export function saveResume(resumeId, userId, fields) {
+  return prisma.resume.update({
+    where: { id: resumeId, user_id: userId },
+    data: buildResumeUpdateData(fields),
+    include: resumeIncludeRelations
+  });
 }
 
 export async function updateResumeFields(resumeId, userId, resumeFields, client = prisma) {

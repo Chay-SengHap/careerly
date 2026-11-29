@@ -248,13 +248,22 @@ export const getUserResumes = async (req, res) => {
 
 // PUT /api/resumes/update
 export const updateResume = async (req, res) => {
+  let uploadedFileId;
+  let databaseSaved = false;
   try {
     const userId = req.userId;
     const { resumeId, resumeData, removeBackground } = req.body;
     const image = req.file;
 
+    if (typeof resumeId !== "string" || !resumeId) {
+      return res.status(400).json({ message: "A CV ID is required to save your changes." });
+    }
+
     // Verify ownership: a user can never change another user's CV
-    const existingResume = await resumeRepository.getResumeById(resumeId, userId);
+    const existingResume = await prisma.resume.findFirst({
+      where: { id: resumeId, user_id: userId },
+      select: { id: true }
+    });
     if (!existingResume) {
       return res.status(404).json({
         message: "Resume not found or you are not authorized to edit it"
@@ -264,70 +273,84 @@ export const updateResume = async (req, res) => {
     const data = cleanResumeData(
       typeof resumeData === "string" ? JSON.parse(resumeData) : resumeData || {}
     );
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return res.status(400).json({ message: "The CV data could not be read. Please try saving again." });
+    }
 
     if (data.public !== undefined) {
       data.is_public = data.public;
     }
 
-    if (image) {
-      const stream = fs.createReadStream(image.path);
-      const response = await imageKit.files.upload({
-        file: stream,
-        fileName: `resume-${resumeId}.jpg`,
-        folder: "user-resume",
-        useUniqueFileName: false,
-        transformation: {
-          pre: "w-300,h-300,fo-face,z-0.75" + (removeBackground ? ",e-bgremove" : "")
-        }
-      });
+    // The photo picker (and guest drafts) use compressed data URLs. Accept these
+    // alongside multipart files, then store only the ImageKit URL in PostgreSQL.
+    const photo = data.personal_info?.image_url;
+    const embeddedPhoto = typeof photo === "string" && photo.startsWith("data:");
+    if (embeddedPhoto && !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(photo)) {
+      return res.status(400).json({ message: "Choose a valid JPG, PNG, or WebP photo." });
+    }
 
-      if (fs.existsSync(image.path)) {
-        fs.unlinkSync(image.path);
+    if (image || embeddedPhoto) {
+      if (!process.env.IMAGEKIT_PRIVATE_KEY?.trim()) {
+        return res.status(503).json({ message: "Photo storage is not configured. Please contact support or save without a photo." });
+      }
+
+      let response;
+      try {
+        response = await imageKit.files.upload({
+          file: image ? fs.createReadStream(image.path) : photo,
+          fileName: `resume-${resumeId}.jpg`,
+          folder: "user-resume",
+          // Keep the currently saved photo intact if the database save fails.
+          useUniqueFileName: true,
+          transformation: {
+            pre: "w-300,h-300,fo-face,z-0.75" +
+              (removeBackground === "yes" || removeBackground === true ? ",e-bgremove" : "")
+          }
+        }, { timeout: 30_000, maxRetries: 0 });
+      } catch (error) {
+        console.error("CV photo upload failed:", error.status || error.name);
+        return res.status(502).json({ message: "Your photo could not be uploaded. Your changes were not saved; please try again." });
+      }
+      uploadedFileId = response.fileId;
+      if (!response.url) {
+        throw Object.assign(new Error("Photo storage did not return an image URL. Please try again."), { statusCode: 502 });
       }
 
       if (!data.personal_info) data.personal_info = {};
       data.personal_info.image_url = response.url;
     }
 
-    await prisma.$transaction(async (tx) => {
-      await resumeRepository.updateResumeFields(resumeId, userId, data, tx);
-
-      if (data.personal_info) {
-        await resumeRepository.upsertPersonalInfo(resumeId, data.personal_info, tx);
-      }
-
-      if (data.experience !== undefined || data.experiences !== undefined) {
-        await resumeRepository.replaceExperiences(resumeId, data.experience || data.experiences, tx);
-      }
-
-      if (data.education !== undefined) {
-        await resumeRepository.replaceEducation(resumeId, data.education, tx);
-      }
-
-      if (data.project !== undefined || data.projects !== undefined) {
-        await resumeRepository.replaceProjects(resumeId, data.project || data.projects, tx);
-      }
-
-      if (data.skills !== undefined) {
-        await resumeRepository.replaceSkills(resumeId, data.skills, tx);
-      }
-    });
-
-    const updatedResume = await resumeRepository.getResumeById(resumeId, userId);
+    const updatedResume = await resumeRepository.saveResume(resumeId, userId, data);
+    databaseSaved = true;
 
     return res.status(200).json({
       message: "Resume updated successfully",
       resume: updatedResume
     });
   } catch (error) {
-    if (req.file && fs.existsSync(req.file.path)) {
-      try {
-        fs.unlinkSync(req.file.path);
-      } catch (_) {}
+    if (uploadedFileId && !databaseSaved) {
+      await imageKit.files.delete(uploadedFileId, { timeout: 5_000, maxRetries: 0 }).catch((cleanupError) => {
+        console.error("Unsaved CV photo cleanup failed:", cleanupError.status || cleanupError.name);
+      });
     }
-    console.error("Update resume error:", error);
-    return res.status(500).json({
-      message: error.message
+    console.error("Update resume error:", error.code || error.name);
+    if (error instanceof SyntaxError || error.statusCode === 400) {
+      return res.status(400).json({ message: error.statusCode === 400 ? error.message : "The CV data could not be read. Please try saving again." });
+    }
+    if (error.code === "P2025") {
+      return res.status(404).json({ message: "Resume not found or you are not authorized to edit it" });
+    }
+    if (["P1001", "P1002", "P1008", "P1017", "P2024", "P2028"].includes(error.code)) {
+      return res.status(503).json({ message: "The database took too long to save your CV. Please try again shortly." });
+    }
+    return res.status(error.statusCode || 500).json({
+      message: error.statusCode ? error.message : "Your CV could not be saved. Please try again."
     });
+  } finally {
+    if (req.file?.path) {
+      await fs.promises.unlink(req.file.path).catch((error) => {
+        if (error.code !== "ENOENT") console.error("Temporary photo cleanup failed:", error.code);
+      });
+    }
   }
 };
